@@ -25,6 +25,12 @@ pub fn get_paper_positions_db_path() -> PathBuf {
     get_data_directory().join(PAPER_POSITIONS_FILE)
 }
 
+// FORK: T21 trade log
+/// Returns the fork trade excursion log database path.
+pub fn get_fork_trade_log_db_path() -> PathBuf {
+    get_data_directory().join("fork_trade_log.db")
+}
+
 /// Returns the wallet database path (balance monitor: snapshots, worth history).
 pub fn get_wallet_db_path() -> PathBuf {
     get_data_directory().join("wallet.db")

@@ -6,3 +6,4 @@
 pub mod balance;
 pub mod holder_gate;
 pub mod ohlcv_priority;
+pub mod trade_log;

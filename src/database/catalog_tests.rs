@@ -113,6 +113,8 @@ fn wallet_scoped_stores_name_their_metadata_tables() {
             &PAPER_POSITIONS,
             include_str!("../positions/database/types.rs"),
         ),
+        // FORK: T21 trade log
+        (&FORK_TRADE_LOG, include_str!("../fork/trade_log.rs")),
         (
             &TRANSACTIONS,
             include_str!("../transactions/database/schema.rs"),
@@ -125,7 +127,13 @@ fn wallet_scoped_stores_name_their_metadata_tables() {
     let scoped: Vec<&str> = wallet_scoped_stores().map(|(store, _)| store.id).collect();
     assert_eq!(
         scoped,
-        vec!["positions", "paper_positions", "transactions", "wallet"]
+        vec![
+            "positions",
+            "paper_positions",
+            "fork_trade_log", // FORK: T21 trade log
+            "transactions",
+            "wallet"
+        ]
     );
     for (store, source) in sources {
         let scope = store.wallet_scope.expect("wallet-scoped store");

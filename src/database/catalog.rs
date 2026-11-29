@@ -398,6 +398,24 @@ pub const PAPER_POSITIONS: StoreSpec = shared(
 )
 .wallet_scoped("position_metadata", "Paper positions")
 .pooled(5, Some(1));
+// FORK: T21 trade log (fork_trade_log.db). Not an entry store, so its health never gates
+// entries or exits; its metadata table never records a wallet, so the wallet check can never
+// report a mismatch for it; min_reader_version == baseline, so it never raises the fence.
+pub const FORK_TRADE_LOG: StoreSpec = shared(
+    "fork_trade_log",
+    paths::get_fork_trade_log_db_path,
+    DbConfig::new(configure::DbPreset::Cold),
+    StoreClass::Ledger,
+    crate::fork::trade_log::SCHEMA,
+    &[],
+    &[
+        keep("entry_facts", Ledger),
+        keep("exit_facts", Ledger),
+        keep("fork_trade_log_metadata", Schema),
+    ],
+)
+.wallet_scoped("fork_trade_log_metadata", "Trade log")
+.pooled(2, Some(1));
 pub const COPY_TRADING: StoreSpec = shared(
     "copy_trading",
     paths::get_copy_trading_db_path,
@@ -606,12 +624,13 @@ pub const ATA_CLEANUP: StoreSpec = shared(
 .pooled(3, Some(1));
 
 /// Every app-owned store, vault first and caches last.
-pub const STORES: [&StoreSpec; 17] = [
+pub const STORES: [&StoreSpec; 18] = [
     &WALLETS,
     &POSITIONS,
     &PAPER_POSITIONS,
     &COPY_TRADING,
     &STRATEGIES,
+    &FORK_TRADE_LOG, // FORK: T21 trade log
     &AGENT_CONTROL,
     &AI,
     &AI_CHAT,
