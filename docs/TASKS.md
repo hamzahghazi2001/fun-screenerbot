@@ -137,5 +137,25 @@ Manual gate (you): CI build, deploy between trades, `dynamic_size_enabled = true
   - Files: `src/fork/ohlcv_priority.rs`, `src/fork/mod.rs`, `src/ohlcvs/monitor.rs`
   - Tests: the nine `ohlcv_*` unit tests in tasks/T18b.md plus three existing monitor tests.
 
+## Day 3 — A2 measurement
+
+Source: docs/STRATEGY_A2.md (order T21 → T23 → T22).
+
+- [ ] **T21 Trade excursion log + CSV export** · agy flash-high writes, claude reviews the exit hook
+  - Goal: for every closed position on both books, persist and export: entry time, exit time, entry strategy id, token age and market cap at entry, peak and trough P&L % (`price_highest` / `price_lowest` already exist in `src/positions/types.rs` — reuse them, check they are persisted), time to peak, exit reason (stop / TP rung / break-even / time override / stagnation / strategy exit / manual), trigger price vs fill price for the exit, fees.
+  - First step: inventory what is already stored (`src/positions/types.rs`, `state.rs`, `operations/close.rs`, `apply.rs`, ledger) and only add what is missing.
+  - Files (expected): `src/positions/{types,state}.rs` + DB migration if needed, `src/trader/monitors/exit.rs` (record only, no behaviour change), `src/trader/paper/executor.rs`, one webserver route for CSV.
+  - Tests: exit reason recorded for each exit path in paper; CSV row matches position; behaviour unchanged with export unused.
+
+- [ ] **T23 SOL reserve before entry** · claude (money path)
+  - Goal: `trader.min_sol_reserve_sol: f64 = 0.0` (off = upstream). When > 0, refuse a new entry if cached SOL balance − trade size − ~0.0021 SOL token-account rent − fee estimate < reserve. Paper uses its own paper balance. Recommended value 0.02.
+  - Files: `src/config/schemas/trader.rs`, `src/trader/config.rs`, new `src/trader/safety/reserve.rs`, `src/trader/safety/mod.rs`, `src/trader/admission.rs`, `locales/en/config.ftl`.
+  - Tests: `reserve_zero_matches_upstream`, `entry_refused_below_reserve`, `entry_allowed_at_exact_reserve`, `reserve_counts_rent_and_fees`.
+
+- [ ] **T22 RandomGate entry condition (baseline)** · split like T05a/T05: T22a evaluator · claude, T22 registration · flash
+  - Goal: ENTRY condition `RandomGate { pass_pct }` (0–100), seeded per (mint, evaluation minute) so a re-check in the same minute gives the same answer; true with probability pass_pct/100. Used only for the S3 baseline strategy.
+  - Files: `src/strategies/conditions/random_gate.rs`, `src/strategies/conditions/mod.rs`, `src/strategies/conditions/catalog.rs`, `locales/en/strategies.ftl`, `tools/tests/fixtures/dashboard/trader/strategies_condition_schemas.json`.
+  - Tests: `random_gate_0_never`, `random_gate_100_always`, `random_gate_deterministic_same_minute`, `random_gate_rate_close_to_pass_pct` (10k samples ±2pp), catalog/condition_schema listing tests.
+
 ## Later (not in the 2 days)
 Per-entry-strategy exit policy in `resolve_exit_policy()` (A and B side by side) · Solana Tracker bundler/insider filter · passphrase layer on the wallet key · paper-mode shadow clone of the entry strategy (dashboard, no code).
