@@ -471,8 +471,9 @@ fn the_market_context_takes_each_time_from_its_own_source() {
     let market = strategy_market_data(Some(&token), None, None, None);
     assert_eq!(market.snapshot_at, Some(fetched));
     assert!(market.transactions.is_some());
-    // A pool time or a discovery time is never passed off as the creation time.
-    assert_eq!(market.token_created_at, None);
+    // FORK: T26 a pool time is the creation time when no on-chain time is known (a
+    // discovery time never is).
+    assert_eq!(market.token_created_at, token.pool_created_at);
     assert_eq!(market.reference_size_native, None);
 
     let created = fetched - chrono::Duration::days(5);
@@ -484,7 +485,8 @@ fn the_market_context_takes_each_time_from_its_own_source() {
     // age rule would otherwise read every such token as decades old.
     token.blockchain_created_at = Some(chrono::DateTime::UNIX_EPOCH);
     let market = strategy_market_data(Some(&token), None, None, None);
-    assert_eq!(market.token_created_at, None);
+    // FORK: T26 the invalid on-chain time is skipped and the pool time is used.
+    assert_eq!(market.token_created_at, token.pool_created_at);
 }
 
 // ==================== OHLCV READINESS ====================

@@ -148,6 +148,11 @@ Source: docs/STRATEGY_A2.md (order T21 → T23 → T22).
   - Tests: exit reason recorded for each exit path in paper; CSV row matches position; behaviour unchanged with export unused.
   - Split (tasks/T21.md): [x] **T21a** store, queue, peak map, CSV builders · flash-high · [x] **T21a2** `fork_trade_log` wallet-scoped catalog store (`// FORK:` in database/catalog.rs), never an entry store, never records a wallet · claude · [x] **T21b** exit hook (reason, rung, trigger price, sale ref) · claude · [ ] **T21c** entry + peak hooks · flash-high · [ ] **T21d** CSV route · flash-medium
 
+- [x] **T26 TokenAge pool fallback** · claude (entry logic; done before T21c, unblocks the live paper strategy)
+  - Goal: TokenAge reads the earlier valid on-chain or pool time (`Token::created_at().age_origin()`), never discovery; nothing writes `blockchain_created_at`, so TokenAge was always Unknown.
+  - Files: `src/trader/evaluators/strategies.rs` (`strategy_market_data`, `// FORK:`); dashboard "Test against a token" uses the same function via `live_strategy_context`.
+  - Tests: `token_age_uses_pool_time_when_on_chain_missing`, `token_age_prefers_earlier_of_on_chain_and_pool`, `token_age_unknown_when_only_discovery_time`.
+
 - [ ] **T23 SOL reserve before entry** · claude (money path)
   - Goal: `trader.min_sol_reserve_sol: f64 = 0.0` (off = upstream). When > 0, refuse a new entry if cached SOL balance − trade size − ~0.0021 SOL token-account rent − fee estimate < reserve. Paper uses its own paper balance. Recommended value 0.02.
   - Files: `src/config/schemas/trader.rs`, `src/trader/config.rs`, new `src/trader/safety/reserve.rs`, `src/trader/safety/mod.rs`, `src/trader/admission.rs`, `locales/en/config.ftl`.

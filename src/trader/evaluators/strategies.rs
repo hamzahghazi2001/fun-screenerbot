@@ -114,11 +114,10 @@ fn exit_decision(
 
 /// The market inputs of a strategy: the live pool's liquidity and the pool it was read
 /// from, the trade size an entry would spend, and from the cached token snapshot its transaction counts, when that
-/// snapshot was fetched and when the token was created on-chain.
+/// snapshot was fetched and when the token was created (FORK T26: on-chain or pool time).
 ///
 /// Each value stays absent when its own source is: an uncached token has no counts and no
-/// snapshot time, and a token without a valid on-chain creation time has none, whatever
-/// other time the token carries.
+/// snapshot time, and a token whose only known time is its discovery has no creation time.
 pub fn strategy_market_data(
     token: Option<&Token>,
     liquidity_sol: Option<f64>,
@@ -130,7 +129,9 @@ pub fn strategy_market_data(
         liquidity_pool,
         transactions: token.map(TransactionCounts::from_token),
         snapshot_at: token.map(|token| token.market_data_last_fetched_at),
-        token_created_at: token.and_then(Token::on_chain_created_at),
+        // FORK: T26 the earlier valid on-chain or pool time (`Token::created_at`), never the
+        // discovery time; nothing writes the on-chain time, so TokenAge was always unknown.
+        token_created_at: token.and_then(|token| token.created_at().age_origin()),
         reference_size_native,
     }
 }
@@ -789,5 +790,80 @@ mod tests {
             .and_then(|counts| counts.h1)
             .expect("the hour's counts come from the stored snapshot");
         assert_eq!((h1.buys, h1.sells), (120, 80));
+    }
+
+    // ---- FORK: T26 TokenAge pool fallback ----
+
+    /// A token discovered at `discovered` with the given on-chain and pool creation times.
+    fn aged_token(
+        discovered: DateTime<Utc>,
+        on_chain: Option<DateTime<Utc>>,
+        pool: Option<DateTime<Utc>>,
+    ) -> Token {
+        serde_json::from_value(serde_json::json!({
+            "mint": "AgeMint111111111111111111111111111111111111",
+            "symbol": "AGE",
+            "name": "Age Token",
+            "data_source": "DexScreener",
+            "first_discovered_at": discovered,
+            "blockchain_created_at": on_chain,
+            "pool_created_at": pool,
+            "metadata_last_fetched_at": discovered,
+            "decimals_last_fetched_at": discovered,
+            "market_data_last_fetched_at": discovered,
+            "pool_price_last_calculated_at": discovered,
+            "price_usd": 0.0,
+            "price_sol": 0.0,
+            "price_native": "0",
+            "websites": [],
+            "socials": [],
+            "is_rugged": false,
+            "security_risks": [],
+            "top_holders": [],
+            "is_blacklisted": false,
+            "priority": "PoolTracked",
+        }))
+        .expect("token fixture")
+    }
+
+    #[test]
+    fn token_age_uses_pool_time_when_on_chain_missing() {
+        let now = Utc::now();
+        let pool = now - chrono::Duration::hours(30);
+        let token = aged_token(now, None, Some(pool));
+        let market = strategy_market_data(Some(&token), None, None, None);
+        assert_eq!(market.token_created_at, Some(pool));
+    }
+
+    #[test]
+    fn token_age_prefers_earlier_of_on_chain_and_pool() {
+        let now = Utc::now();
+        let older = now - chrono::Duration::hours(70);
+        let newer = now - chrono::Duration::hours(10);
+
+        let pool_older = aged_token(now, Some(newer), Some(older));
+        let market = strategy_market_data(Some(&pool_older), None, None, None);
+        assert_eq!(market.token_created_at, Some(older));
+
+        let mint_older = aged_token(now, Some(older), Some(newer));
+        let market = strategy_market_data(Some(&mint_older), None, None, None);
+        assert_eq!(market.token_created_at, Some(older));
+    }
+
+    #[test]
+    fn token_age_unknown_when_only_discovery_time() {
+        let now = Utc::now();
+        let token = aged_token(now - chrono::Duration::hours(5), None, None);
+        let market = strategy_market_data(Some(&token), None, None, None);
+        assert_eq!(market.token_created_at, None);
+
+        // The 0 epoch some sources report is not a time either, on-chain or pool.
+        let epoch = aged_token(
+            now,
+            Some(chrono::DateTime::UNIX_EPOCH),
+            Some(chrono::DateTime::UNIX_EPOCH),
+        );
+        let market = strategy_market_data(Some(&epoch), None, None, None);
+        assert_eq!(market.token_created_at, None);
     }
 }
