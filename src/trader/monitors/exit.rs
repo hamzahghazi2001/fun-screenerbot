@@ -331,9 +331,22 @@ async fn execute_exit(evaluation: PositionEvaluation) -> bool {
         return false;
     }
 
-    match executors::execute_tracked_exit(&decision, Some(&evaluation.symbol), evaluation.origin)
-        .await
-    {
+    let outcome =
+        executors::execute_tracked_exit(&decision, Some(&evaluation.symbol), evaluation.origin)
+            .await;
+    // FORK: T21 trade log. Record only, after the exit returned: sync, never awaits, never
+    // fails, and leaves `outcome` and this function's return value untouched.
+    match &outcome {
+        Ok(result) => crate::fork::trade_log::record_exit(
+            &decision,
+            crate::fork::trade_log::ExitOutcome::Done(result),
+        ),
+        Err(e) => crate::fork::trade_log::record_exit(
+            &decision,
+            crate::fork::trade_log::ExitOutcome::Failed(&e.to_string()),
+        ),
+    }
+    match outcome {
         Ok(result) => {
             if result.success {
                 logger::info(

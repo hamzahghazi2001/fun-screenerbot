@@ -146,7 +146,7 @@ Source: docs/STRATEGY_A2.md (order T21 → T23 → T22).
   - First step: inventory what is already stored (`src/positions/types.rs`, `state.rs`, `operations/close.rs`, `apply.rs`, ledger) and only add what is missing.
   - Files (expected): `src/positions/{types,state}.rs` + DB migration if needed, `src/trader/monitors/exit.rs` (record only, no behaviour change), `src/trader/paper/executor.rs`, one webserver route for CSV.
   - Tests: exit reason recorded for each exit path in paper; CSV row matches position; behaviour unchanged with export unused.
-  - Split (tasks/T21.md): [x] **T21a** store, queue, peak map, CSV builders · flash-high · [x] **T21a2** `fork_trade_log` wallet-scoped catalog store (`// FORK:` in database/catalog.rs), never an entry store, never records a wallet · claude · [ ] **T21b** exit hook · claude · [ ] **T21c** entry + peak hooks · flash-high · [ ] **T21d** CSV route · flash-medium
+  - Split (tasks/T21.md): [x] **T21a** store, queue, peak map, CSV builders · flash-high · [x] **T21a2** `fork_trade_log` wallet-scoped catalog store (`// FORK:` in database/catalog.rs), never an entry store, never records a wallet · claude · [x] **T21b** exit hook (reason, rung, trigger price, sale ref) · claude · [ ] **T21c** entry + peak hooks · flash-high · [ ] **T21d** CSV route · flash-medium
 
 - [ ] **T23 SOL reserve before entry** · claude (money path)
   - Goal: `trader.min_sol_reserve_sol: f64 = 0.0` (off = upstream). When > 0, refuse a new entry if cached SOL balance − trade size − ~0.0021 SOL token-account rent − fee estimate < reserve. Paper uses its own paper balance. Recommended value 0.02.

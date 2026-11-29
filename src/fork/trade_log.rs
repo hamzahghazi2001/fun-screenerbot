@@ -21,6 +21,7 @@ use crate::database::schema::{ddl, SchemaContext, StoreSchema};
 use crate::errors::DatabaseError;
 
 use crate::positions::{Book, ExitRecord, Position, PositionOrigin};
+use crate::trader::{TradeDecision, TradeResult};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Peak {
@@ -345,7 +346,30 @@ impl Submitter {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Facts `submit` saw on this thread, while a test captures them.
+    static CAPTURED: std::cell::RefCell<Option<Vec<Fact>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f` with this thread's submissions captured, returning what was submitted.
+#[cfg(test)]
+pub(crate) fn capture_submitted(f: impl FnOnce()) -> Vec<Fact> {
+    CAPTURED.with(|c| *c.borrow_mut() = Some(Vec::new()));
+    f();
+    CAPTURED.with(|c| c.borrow_mut().take().unwrap_or_default())
+}
+
+/// Queues `fact` for the writer without waiting. A full or closed queue, or no runtime,
+/// drops the fact and counts it. Never blocks, never fails.
 pub fn submit(fact: Fact) {
+    #[cfg(test)]
+    CAPTURED.with(|c| {
+        if let Some(captured) = c.borrow_mut().as_mut() {
+            captured.push(fact.clone());
+        }
+    });
     let sender = match SENDER.get() {
         Some(s) => s,
         None => {
@@ -444,6 +468,80 @@ pub fn forget_peak(book: Book, position_id: i64) {
         return;
     };
     map.remove(&(book, position_id));
+}
+
+/// What the exit executor returned for a decision: its result, or the error text.
+pub enum ExitOutcome<'a> {
+    Done(&'a TradeResult),
+    Failed(&'a str),
+}
+
+/// The fact an exit decision leaves: why the exit rule fired (`reason`, the same
+/// `TradeReason` id `closed_reason` stores), the rung, the share sold, the price the rule
+/// evaluated (`trigger_price`), and the sale reference the booked exit record carries
+/// (live: the transaction signature; paper: the leg ref). Pure; reads nothing global.
+pub fn exit_fact(decision: &TradeDecision, outcome: ExitOutcome<'_>) -> ExitFact {
+    let paper_leg = match outcome {
+        ExitOutcome::Done(result) => result.paper.as_ref().and_then(|p| p.filled()),
+        ExitOutcome::Failed(_) => None,
+    };
+    let position_id = decision
+        .position_id
+        .as_deref()
+        .and_then(|id| id.parse::<i64>().ok())
+        .or_else(|| paper_leg.map(|leg| leg.position_id))
+        .or_else(|| match outcome {
+            ExitOutcome::Done(result) => result
+                .position_id
+                .as_deref()
+                .and_then(|id| id.parse::<i64>().ok()),
+            ExitOutcome::Failed(_) => None,
+        });
+    let (submitted, sale_ref, error) = match outcome {
+        ExitOutcome::Done(result) => (
+            result.success,
+            paper_leg.map(|leg| leg.leg_ref.clone()).or_else(|| {
+                result
+                    .tx_signature
+                    .clone()
+                    .filter(|signature| !signature.is_empty())
+            }),
+            result.error.clone(),
+        ),
+        ExitOutcome::Failed(error) => (false, None, Some(error.to_owned())),
+    };
+    ExitFact {
+        book: decision.book,
+        position_id,
+        mint: decision.mint.clone(),
+        decided_at: decision.timestamp,
+        reason: format!("{:?}", decision.reason),
+        strategy_id: decision.strategy_id.clone(),
+        take_profit_level: decision.take_profit_level,
+        exit_percentage: decision.exit_percentage,
+        trigger_price: decision.price_native,
+        sale_ref,
+        submitted,
+        error,
+        peak: None,
+    }
+}
+
+/// Records an exit decision and its outcome. Sync and non-blocking: builds the fact, adds
+/// the in-memory peak, and queues it. A filled full paper exit closes its round at once, so
+/// its peak is forgotten; a live full exit keeps its peak until restart, since the sale may
+/// still fail verification and leave the position open.
+pub fn record_exit(decision: &TradeDecision, outcome: ExitOutcome<'_>) {
+    let mut fact = exit_fact(decision, outcome);
+    fact.peak = fact.position_id.and_then(|id| peak(fact.book, id));
+    let forget = (fact.book == Book::Paper && fact.submitted && fact.exit_percentage.is_none())
+        .then_some(fact.position_id)
+        .flatten();
+    let book = fact.book;
+    submit(Fact::Exit(fact));
+    if let Some(id) = forget {
+        forget_peak(book, id);
+    }
 }
 
 pub struct ExportInput<'a> {
@@ -1649,5 +1747,203 @@ mod tests {
         let records: Vec<csv::StringRecord> = reader.records().map(|r| r.unwrap()).collect();
         let slippage: f64 = records[0][10].parse().unwrap();
         assert!((slippage - 5.0).abs() < 1e-9);
+    }
+
+    // ---- T21b: exit facts ----
+
+    use crate::trader::paper::{PaperLegEvidence, PaperLegFill, PaperSellFill};
+    use crate::trader::{TradeAction, TradePriority, TradeReason};
+
+    fn exit_decision(
+        book: Book,
+        reason: TradeReason,
+        rung: Option<u32>,
+        pct: Option<f64>,
+        trigger: f64,
+    ) -> TradeDecision {
+        TradeDecision {
+            position_id: Some("42".to_string()),
+            mint: "Mint1111111111111111111111111111111111111111".to_string(),
+            action: TradeAction::Sell,
+            reason,
+            strategy_id: Some("exit_strat".to_string()),
+            book,
+            timestamp: Utc::now(),
+            priority: TradePriority::High,
+            price_native: Some(trigger),
+            size_native: None,
+            exit_percentage: pct,
+            take_profit_level: rung,
+            slippage_pct: None,
+            paper_leg_key: None,
+        }
+    }
+
+    fn paper_filled(decision: &TradeDecision, leg_ref: &str) -> TradeResult {
+        let fill = PaperSellFill {
+            token_amount: 1000.0,
+            market_price_sol: 0.002,
+            priced_from_pool: true,
+            fill_price_sol: 0.0019,
+            gross_sol: 1.9,
+            referral_fee_sol: 0.0095,
+            network_fee_sol: 0.000005,
+            priority_fee_sol: 0.0001,
+            net_proceeds_sol: 1.89,
+            model: crate::trader::paper::PaperModel::Quote,
+            quote: None,
+        };
+        TradeResult::paper(
+            decision.clone(),
+            PaperLegEvidence {
+                leg_ref: leg_ref.to_string(),
+                position_id: 42,
+                fill: PaperLegFill::Sell(fill),
+                replayed: false,
+            },
+        )
+    }
+
+    fn assert_paper_exit(reason: TradeReason, name: &str, rung: Option<u32>, pct: Option<f64>) {
+        let decision = exit_decision(Book::Paper, reason, rung, pct, 0.002);
+        let result = paper_filled(&decision, "leg-1");
+        let fact = exit_fact(&decision, ExitOutcome::Done(&result));
+        assert_eq!(fact.book, Book::Paper);
+        assert_eq!(fact.position_id, Some(42));
+        assert_eq!(fact.reason, name);
+        assert_eq!(fact.take_profit_level, rung);
+        assert_eq!(fact.exit_percentage, pct);
+        assert_eq!(fact.trigger_price, Some(0.002));
+        assert_eq!(fact.sale_ref.as_deref(), Some("leg-1"));
+        assert_eq!(fact.strategy_id.as_deref(), Some("exit_strat"));
+        assert!(fact.submitted);
+        assert_eq!(fact.error, None);
+        assert_eq!(fact.decided_at, decision.timestamp);
+    }
+
+    #[test]
+    fn exit_fact_stop_loss() {
+        assert_paper_exit(TradeReason::StopLoss, "StopLoss", None, None);
+    }
+
+    #[test]
+    fn exit_fact_take_profit_rung_1() {
+        assert_paper_exit(TradeReason::TakeProfit, "TakeProfit", Some(1), Some(50.0));
+    }
+
+    #[test]
+    fn exit_fact_break_even() {
+        assert_paper_exit(TradeReason::BreakEvenStop, "BreakEvenStop", None, None);
+    }
+
+    #[test]
+    fn exit_fact_time_override() {
+        assert_paper_exit(TradeReason::TimeOverride, "TimeOverride", None, None);
+    }
+
+    #[test]
+    fn exit_fact_stagnation() {
+        assert_paper_exit(TradeReason::TimeStagnation, "TimeStagnation", None, None);
+    }
+
+    #[test]
+    fn exit_fact_strategy_exit() {
+        assert_paper_exit(TradeReason::StrategyExit, "StrategyExit", None, None);
+    }
+
+    #[test]
+    fn exit_fact_live_uses_tx_signature() {
+        let decision = exit_decision(
+            Book::Live,
+            TradeReason::TakeProfit,
+            Some(1),
+            Some(50.0),
+            0.002,
+        );
+        let result = TradeResult::success(decision.clone(), "SIG123".to_string(), None, None, None);
+        let fact = exit_fact(&decision, ExitOutcome::Done(&result));
+        assert_eq!(fact.sale_ref.as_deref(), Some("SIG123"));
+        assert_eq!(fact.position_id, Some(42));
+        assert!(fact.submitted);
+    }
+
+    #[test]
+    fn exit_fact_failed_exit_recorded_unsubmitted() {
+        let decision = exit_decision(Book::Live, TradeReason::StopLoss, None, None, 0.001);
+        let fact = exit_fact(&decision, ExitOutcome::Failed("rpc timeout"));
+        assert!(!fact.submitted);
+        assert_eq!(fact.sale_ref, None);
+        assert_eq!(fact.error.as_deref(), Some("rpc timeout"));
+        assert_eq!(fact.trigger_price, Some(0.001));
+
+        let refused = TradeResult::failure_at(
+            decision.clone(),
+            crate::trader::TradeStep::Quote,
+            "no route".to_string(),
+            0,
+        );
+        let fact = exit_fact(&decision, ExitOutcome::Done(&refused));
+        assert!(!fact.submitted);
+        assert_eq!(fact.sale_ref, None);
+        assert_eq!(fact.error.as_deref(), Some("no route"));
+    }
+
+    #[test]
+    fn record_exit_carries_the_peak_and_is_captured() {
+        forget_peak(Book::Paper, 42);
+        let at = Utc::now();
+        note_peak(Book::Paper, 42, 0.004, at);
+        let decision = exit_decision(
+            Book::Paper,
+            TradeReason::TakeProfit,
+            Some(1),
+            Some(50.0),
+            0.004,
+        );
+        let result = paper_filled(&decision, "leg-tp1");
+        let captured = capture_submitted(|| record_exit(&decision, ExitOutcome::Done(&result)));
+        assert_eq!(captured.len(), 1);
+        let Fact::Exit(fact) = &captured[0] else {
+            panic!("expected an exit fact");
+        };
+        assert_eq!(fact.peak, Some(Peak { price: 0.004, at }));
+        // A partial exit keeps the peak for the rest of the round.
+        assert!(peak(Book::Paper, 42).is_some());
+        forget_peak(Book::Paper, 42);
+    }
+
+    #[test]
+    fn record_exit_forgets_peak_after_paper_full_exit_only() {
+        let at = Utc::now();
+        // Paper full exit, filled: forgotten.
+        note_peak(Book::Paper, 42, 0.004, at);
+        let decision = exit_decision(Book::Paper, TradeReason::StopLoss, None, None, 0.001);
+        let result = paper_filled(&decision, "leg-sl");
+        capture_submitted(|| record_exit(&decision, ExitOutcome::Done(&result)));
+        assert!(peak(Book::Paper, 42).is_none());
+
+        // Paper full exit that failed: kept.
+        note_peak(Book::Paper, 42, 0.004, at);
+        capture_submitted(|| record_exit(&decision, ExitOutcome::Failed("no quote")));
+        assert!(peak(Book::Paper, 42).is_some());
+        forget_peak(Book::Paper, 42);
+
+        // Live full exit, submitted: kept (verification may still fail).
+        note_peak(Book::Live, 42, 0.004, at);
+        let live = exit_decision(Book::Live, TradeReason::StopLoss, None, None, 0.001);
+        let sent = TradeResult::success(live.clone(), "SIG".to_string(), None, None, None);
+        capture_submitted(|| record_exit(&live, ExitOutcome::Done(&sent)));
+        assert!(peak(Book::Live, 42).is_some());
+        forget_peak(Book::Live, 42);
+    }
+
+    #[test]
+    fn record_exit_never_fails_when_log_unavailable() {
+        // No tokio runtime on this thread: the queue cannot start, so the fact is dropped
+        // and counted, and record_exit still returns normally.
+        let decision = exit_decision(Book::Live, TradeReason::StopLoss, None, None, 0.001);
+        let before = dropped_count();
+        record_exit(&decision, ExitOutcome::Failed("x"));
+        assert!(dropped_count() > before);
     }
 }
